@@ -30,7 +30,7 @@ Primary goals going forward: software robustness, documentation cleanup, hardwar
 ```json
 { "id": "38:18:2B:8A:1D:B0", "temperature": 22.1, "humidity": 47.4, "pressure": 1003.6 }
 ```
-`temperature` (°C), `humidity` (%) and `pressure` (hPa) are each omitted when unavailable. The firmware also sends diagnostics that the subscriber logs but doesn't store: `source` (which sensor supplied temp/humidity: `sht4x`, `dht22`, `bme280`, …), `dht_error` (DHT22 error code, only when it failed) and `rssi` (dBm).
+`temperature` (°C), `humidity` (%) and `pressure` (hPa) are each omitted when unavailable. The firmware also sends diagnostics that the subscriber logs but doesn't store: `source` (which sensor supplied temp/humidity: `sht4x`, `dht22`, `bme280`, …), `dht_error` (DHT22 error code, only when it failed), `rssi` (dBm) and `i2c` (addresses answering on the I2C bus, e.g. `"0x44 0x76"` = SHT4x + BME280 — the quickest wiring check).
 
 Collectors publish with **QoS 1** and client ID `wskit-<MAC>`; the ESP32 only sleeps once the broker has acknowledged the message. (With QoS 0 the radio was usually switched off before the message left: ~90% of readings were lost.)
 
@@ -168,7 +168,7 @@ The ESP32 deep sleeps between readings; each wake runs `setup()` → `runCycle()
 
 ### Bugs
 - **Rows stored before the pressure fix may have `pressure = 0`** from collectors without a pressure sensor (the subscriber now stores NULL). Clean up with `UPDATE sensor_readings SET pressure = NULL WHERE pressure = 0;`.
-- **Serial Monitor garbles the first wake after flashing** (ESP32): repeated 32-byte chunks of output. It's an Arduino IDE monitor artifact, not the firmware; later wakes print cleanly.
+- **Serial output is garbled while the ESP32 deep sleeps** (CP2102 DevKit): the port fills with repeating junk bytes (`00 80 …`, sometimes a replayed 64-byte block far faster than 115200 baud allows). Real text only appears during a wake or after pressing EN, and uploads can fail at the final verify step with "Serial data stream stopped" even though the write succeeded. For wiring checks, read the `i2c` / `source` fields in the mqtt-subscriber logs instead.
 
 ### Technical Debt
 - **No web authentication**: Dashboard *and* the write endpoints (`PATCH /api/collectors/:id`, `PUT /api/settings`) are open to anyone who can reach port 8080.
@@ -176,7 +176,6 @@ The ESP32 deep sleeps between readings; each wake runs `setup()` → `runCycle()
 - **No tests**: none for any component.
 - **Hardcoded credentials in firmware**: No WiFi provisioning (e.g., WiFiManager) or NVS-based config.
 - **Live feed polls MySQL** every 5 s rather than being pushed from the subscriber.
-- **BME280 runs in normal mode**: Adafruit's `begin()` default keeps it measuring continuously (~0.6 mA, slight self-heating), including while the ESP32 sleeps. Forced mode would fix both.
 - **Weather Underground upload**: UI placeholder in Settings, not implemented.
 
 ---
@@ -192,7 +191,7 @@ See README.md "Feature Roadmap" for the user-facing checklist. Additional engine
 - [ ] Remove `collector-opi-deprecated/`
 - [ ] 3D-printed enclosure: Stephenson screen design in PETG for outdoor placement (draft in `hardware/`)
 - [ ] Schematic: proper CAD circuit diagram (KiCad or similar) replacing raster JPG
-- [ ] BME280 forced mode
+- [x] BME280 forced mode (one measurement per wake, Bosch weather-monitoring settings: 1× oversampling, filter off)
 
 ### V2 (Future)
 - [ ] Solar power design for collector nodes

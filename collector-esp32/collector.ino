@@ -228,10 +228,12 @@ void runCycle() {
     }
   } else if (bmeType == BME_280) {
     bmeName = "bme280";
+    // Forced mode: trigger one measurement and wait for it (a few ms), then the sensor sleeps
+    bool measured = bme280.takeForcedMeasurement();
     float rawP = bme280.readPressure();
     float rawT = bme280.readTemperature();
     float rawH = bme280.readHumidity();
-    if (!isnan(rawP) && !isnan(rawT)) {
+    if (measured && !isnan(rawP) && !isnan(rawT)) {
       p       = rawP / 100.0F;  // Pa -> hPa
       bmeTemp = rawT;
       bmeHumidity = rawH;  // library returns NAN if unavailable; NAN is left out of the JSON
@@ -367,6 +369,13 @@ void setup() {
     Serial.println("BME680 found");
   } else if (bme280.begin(0x76) || bme280.begin(0x77)) {
     bmeType = BME_280;
+    // begin() leaves it in normal mode, measuring continuously (~0.6 mA, slight self-heating),
+    // even while the ESP32 sleeps. Forced mode measures only when asked: Bosch's weather settings
+    bme280.setSampling(Adafruit_BME280::MODE_FORCED,
+                       Adafruit_BME280::SAMPLING_X1,  // temperature
+                       Adafruit_BME280::SAMPLING_X1,  // pressure
+                       Adafruit_BME280::SAMPLING_X1,  // humidity
+                       Adafruit_BME280::FILTER_OFF);
     Serial.println("BME280 found");
   } else if (bmp180.begin()) {
     bmeType = BME_BMP180;
