@@ -6,13 +6,32 @@
 #include <Adafruit_BMP085.h>
 #include <Adafruit_SHT4x.h>
 
+// ESP32 is defined for every ESP32-family chip (classic, C6, S3...), so the
+// FireBeetle 2 ESP32-C6 is picked out by its chip target inside that branch.
 #if defined(ESP32)
   #include <WiFi.h>
   #include <esp_sleep.h>
-  #define LEDPIN 2
-  #define DHTPIN 4
-  #define I2C_SDA 21
-  #define I2C_SCL 22
+  #if defined(CONFIG_IDF_TARGET_ESP32C6)
+    // DFRobot FireBeetle 2 ESP32-C6 (DFR1075). Needs ESP32 Arduino core 3.x and
+    // "USB CDC On Boot: Enabled" in the Tools menu, or Serial output won't show.
+    #define BOARD_NAME "firebeetle2-c6"
+    #define LEDPIN 15         // onboard LED (IO15 / D13)
+    #define DHTPIN 4          // only used if a DHT22 is wired and no SHT4x is found
+    // GPIOs behind the SDA/SCL labels printed on the board (from DFRobot's board
+    // definition). Hardcoded so it works even with the generic C6 board selected,
+    // whose default I2C pins are 23/22.
+    #define I2C_SDA 19
+    #define I2C_SCL 20
+    #define BATTERY_PIN 0     // IO0: onboard battery voltage divider
+    #define BATTERY_DIVIDER 2.0  // divider halves the cell voltage; check against a multimeter
+  #else
+    // Classic ESP32 DevKit (powered through the PowerBoost, no battery sense wired)
+    #define BOARD_NAME "esp32-devkit"
+    #define LEDPIN 2
+    #define DHTPIN 4
+    #define I2C_SDA 21
+    #define I2C_SCL 22
+  #endif
 #elif defined(ARDUINO_SAMD_MKR1000)
   #include <WiFi101.h>
   #define LEDPIN A5
@@ -26,8 +45,8 @@
 char ssid[] = "";
 char pass[] = "";
 
-const char broker[] = "";
-const char mqttUser[] = "";
+const char broker[] = "192.168.5.235";
+const char mqttUser[] = "publisher";
 const char mqttPass[] = "";
 int port = 1883;
 const char topic[] = "General";
@@ -35,14 +54,17 @@ const char topic[] = "General";
 // Publish interval (seconds). ESP32 deep sleeps between readings; MKR1000 stays awake.
 const unsigned long publishInterval = 300;
 
-// Optional static IP (ESP32 only) - the biggest battery saving you can configure:
-// skipping DHCP cuts each wake from ~1.5-2 s to ~0.5 s. Reserve the IP on your router
-// (or pick one outside its DHCP pool). Leave staticIP as 0.0.0.0 to use DHCP.
-// gateway is required when staticIP is set. DNS defaults to the gateway if left 0.0.0.0.
-IPAddress staticIP(0, 0, 0, 0);
-IPAddress gateway(0, 0, 0, 0);  // your router's IP, e.g. 192.168.3.1
+// Optional static IP (ESP32 only) - skips DHCP for a faster connect on each wake.
+// Leave staticIP as 0.0.0.0 to use DHCP. DNS defaults to the gateway if left 0.0.0.0.
+IPAddress staticIP(192, 168, 3, 14);
+IPAddress gateway(192, 168, 3, 1);
 IPAddress subnet(255, 255, 255, 0);
 IPAddress dns(0, 0, 0, 0);
+
+// Low-battery cutoff (boards with battery sensing only). Below this the station
+// skips WiFi (the big current draw) and just sleeps, so the cells aren't run flat.
+// 3300 mV leaves margin above the ~3.0 V point where Li-ion cells start to suffer.
+const int lowBatteryMv = 3300;
 
 
 Adafruit_SHT4x sht4;
@@ -190,8 +212,51 @@ String scanI2C() {
   return found;
 }
 
+// Battery voltage in mV, or -1 if unknown (no battery sensing on this board, or
+// no battery connected, e.g. running from USB). Averages a few samples since
+// single ADC reads are noisy.
+int readBatteryMv() {
+  #if defined(BATTERY_PIN)
+    uint32_t sum = 0;
+    const int samples = 8;
+    for (int i = 0; i < samples; i++) sum += analogReadMilliVolts(BATTERY_PIN);
+    int mv = (int)((sum / samples) * BATTERY_DIVIDER);
+    Serial.print("Battery: ");
+    Serial.print(mv);
+    Serial.println(" mV");
+    // A Li-ion cell can't be below ~2.5 V and still run the board, so a lower
+    // reading means no battery is attached: don't treat it as "low"
+    return mv >= 2500 ? mv : -1;
+  #else
+    return -1;
+  #endif
+}
+
+// Error codes on the LED, for debugging without a serial monitor.
+// 1 slow blink = published OK. Failures blink fast:
+// 2 = all sensors failed, 4 = WiFi failed, 5 = MQTT connect/publish failed, 6 = battery low.
+void blinkCode(int n) {
+  delay(500);  // gap so the code isn't confused with the 3-blink boot indicator
+  for (int i = 0; i < n; i++) {
+    digitalWrite(LEDPIN, HIGH);
+    delay(120);
+    digitalWrite(LEDPIN, LOW);
+    delay(250);
+  }
+}
+
 // One full cycle: read sensors, connect, publish, disconnect
 void runCycle() {
+  // --- Battery check first: if it's too low, don't spend power on WiFi ---
+  int batteryMv = readBatteryMv();
+  if (batteryMv > 0 && batteryMv < lowBatteryMv) {
+    Serial.print("Battery low (");
+    Serial.print(batteryMv);
+    Serial.println(" mV), skipping publish");
+    blinkCode(6);
+    return;
+  }
+
   // --- Read temp/humidity sensor: SHT4x if present, otherwise DHT22 (before WiFi, see readDHT) ---
   float h = NAN, t = NAN;
   const char *thName = NULL;  // sensor that supplied t/h; NULL = it failed
@@ -265,16 +330,19 @@ void runCycle() {
       Serial.println("Temp/humidity sensor unavailable: using BME sensor for temp/humidity");
   }
 
-  // Skip the cycle (and the WiFi connect) only if all sensors failed
-  if (!thOk && !bmeOk) {
-    Serial.println("All sensors failed, skipping publish");
-    return;
+  // All sensors failed: blink the code, but still publish a diagnostic message
+  // (with the I2C scan) so the failure is visible without a serial monitor.
+  bool noSensors = !thOk && !bmeOk;
+  if (noSensors) {
+    Serial.println("All sensors failed, publishing diagnostics only");
+    blinkCode(2);
   }
 
   // --- Connect WiFi ---
   if (!connectWiFi()) {
     Serial.println("WiFi failed, waiting...");
     disconnectWiFi();
+    blinkCode(4);
     maybeRestartAfterFailure();
     return;
   }
@@ -302,6 +370,7 @@ void runCycle() {
     Serial.print("MQTT failed, code = ");
     Serial.println(mqttClient.connectError());
     disconnectWiFi();
+    blinkCode(5);
     maybeRestartAfterFailure();
     return;
   }
@@ -316,8 +385,15 @@ void runCycle() {
   // Diagnostics (not stored; visible in the mqtt-subscriber logs)
   msg += ",\"source\": \"" + String(thOk ? thName : bmeName) + "\"";
   if (dhtErr != DHT22::OK) msg += ",\"dht_error\": " + String(dhtErr);
+  if (batteryMv > 0) msg += ",\"battery_mv\": " + String(batteryMv);
+  #if defined(BOARD_NAME)
+    msg += ",\"board\": \"" BOARD_NAME "\"";
+  #endif
   msg += ",\"rssi\": " + String(WiFi.RSSI());
   msg += ",\"i2c\": \"" + scanI2C() + "\"";
+  if (noSensors) msg += ",\"error\": \"no_sensors\"";
+  msg += ",\"sht_found\": " + String(shtFound ? "true" : "false");
+  msg += ",\"bme_type\": " + String((int)bmeType);
   msg += "}";
 
   // --- Publish ---
@@ -329,6 +405,7 @@ void runCycle() {
     Serial.println("Publish not acknowledged by broker");
     mqttClient.stop();
     disconnectWiFi();
+    blinkCode(5);
     maybeRestartAfterFailure();
     return;
   }
